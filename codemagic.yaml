@@ -1,0 +1,89 @@
+workflows:
+  danlm-reference:
+    name: DanLM V1 reference
+    instance_type: mac_mini_m2
+    max_build_duration: 18
+    environment:
+      xcode: '26.2'
+    scripts:
+      - name: Run pinned DanLM and capture original scores
+        script: |
+          #!/usr/bin/env bash
+          set -euo pipefail
+          mkdir results danlm
+          python3 -m venv .danlm-venv
+          source .danlm-venv/bin/activate
+          python --version > results/python-version.txt
+          git -C danlm init -q
+          git -C danlm fetch --depth=1 https://github.com/dashidhy/DanLM.git d8126cb50098b057e581614fd3c23682024e2147
+          git -C danlm checkout --detach FETCH_HEAD
+          cd danlm
+          git rev-parse HEAD | tee ../results/upstream-commit.txt
+          python -c 'import platform,sys; assert platform.system()=="Darwin" and platform.machine()=="arm64" and sys.version_info[:2]==(3,12)'
+          weight=ckpts/DanLM_v1/dansformer_v1_best_eval.pt
+          echo "5341d7316bac1ead4098c796ea03f7e38fb47f001cc647a52be3ed0d15cd7244  $weight" | shasum -a 256 -c
+          find danzero -name '*.so' -exec shasum -a 256 {} + > ../results/extensions-sha256.txt
+          python -m pip install torch numpy onnxruntime
+          python -m pip freeze > ../results/dependencies.txt
+          PYTHONPATH=. python scripts/evaluate.py --model "$weight" --model-b random --games 2 --device cpu --seed 42 --log-interval 1 | tee ../results/smoke.txt
+          PYTHONPATH=.:ui python - <<'PY'
+          import json
+          from pathlib import Path
+          import numpy as np
+          import torch
+          from game_manager import GameSession
+          from ui_agent import UIAgent
+          from danzero.engine.cards import CARD_INT_TO_STR
+          from danzero.engine.actions import play_type_of
+
+          torch.set_num_threads(2)
+          agent = UIAgent("danlm_v1")
+          rounds = []
+          for seed in (42, 43):
+              session = GameSession(agent)
+              session.auto_play = True
+              session.new_round(seed=seed)
+              decisions = []
+              for step in range(260):
+                  phase = session.phase
+                  if phase == "round_over":
+                      break
+                  if phase in ("tribute_give", "tribute_back"):
+                      session.auto_tribute()
+                      continue
+                  if phase == "tribute_give_done":
+                      session.continue_tribute()
+                      continue
+                  if phase != "playing":
+                      raise RuntimeError(f"Unexpected phase: {phase}")
+                  obs, rnd = session.current_obs, session.current_round
+                  seat = int(obs.player)
+                  legal = np.asarray(obs.legal_plays).copy()
+                  q = np.asarray(agent.get_q_values(obs, rnd)).reshape(-1)
+                  if not (len(q) == len(legal) > 0 and np.isfinite(q).all()):
+                      raise RuntimeError("Invalid original Q scores")
+                  selected = int(agent.select_play(obs, rnd))
+                  if not 0 <= selected < len(legal):
+                      raise RuntimeError("Original selector returned an invalid action index")
+                  decisions.append(dict(
+                      seat=seat, level=int(rnd.level), leading=bool(obs.is_leading),
+                      hand_counts=rnd.state.hands[seat].tolist(),
+                      legal=legal.tolist(), types=[str(play_type_of(p)) for p in legal],
+                      q=q.tolist(), best_q_index=int(q.argmax()),
+                      selected_index=selected, selected_action=legal[selected].tolist(),
+                  ))
+                  session.play_action(selected)
+              if session.phase != "round_over":
+                  raise RuntimeError(f"Did not finish seed {seed}")
+              if len(decisions) != len(session.play_history):
+                  raise RuntimeError("Incomplete trace")
+              rounds.append(dict(seed=seed, start=session.round_start_info,
+                                 tribute=session.tribute_records, public_history=session.play_history,
+                                 result=session.result, decisions=decisions))
+              print(f"Seed {seed}: {len(decisions)} scored decisions")
+          names = [CARD_INT_TO_STR[i] for i in range(54)]
+          payload = dict(card_names=names, rounds=rounds)
+          Path("../results/original-q.json").write_text(json.dumps(payload, allow_nan=False, default=lambda x: x.tolist() if isinstance(x,(np.ndarray,np.generic)) else str(x)))
+          PY
+    artifacts:
+      - 'results/**'
